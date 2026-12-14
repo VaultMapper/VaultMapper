@@ -36,7 +36,6 @@ import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
-import vazkii.quark.base.module.config.Config;
 
 import java.util.HashMap;
 import java.util.List;

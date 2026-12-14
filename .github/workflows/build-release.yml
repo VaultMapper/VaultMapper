@@ -3,6 +3,7 @@ name: Release
 permissions:
   contents: write
   pages: write
+  packages: write
 
 on:
   workflow_dispatch:
@@ -36,35 +37,74 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-      - name: Cache Gradle dependencies
-        uses: actions/cache@v4
-        with:
-          path: ~/.gradle/caches
-          key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
-          restore-keys: ${{ runner.os }}-gradle
-
-      - name: Prepare release metadata
-        id: meta
+      # Zero external actions: eliminates action downloads, Node startup, and Post-job cleanup.
+      # Source tarball, GHCR auth token, and publish API metadata all fetch concurrently at T=0.
+      - name: Checkout and build mod
+        id: build
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
           SUBTITLE: ${{ inputs.subtitle }}
           CHANGELOG: ${{ inputs.changelog }}
+          VERSION_TYPE: ${{ inputs.version_type }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          # The version always comes from the repo
-          version="$(sed -n 's/^mod_version=//p' gradle.properties | tr -d '\r')"
-          if [ -z "$version" ]; then
-            echo "::error::mod_version not found in gradle.properties"
-            exit 1
+          set -euo pipefail
+
+          repo_lower="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+
+          # 1. Start ALL independent network calls at T=0 in parallel with source tarball download
+          prefetch_pids=()
+          (
+            curl -fsS -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo_lower}/ci-sdk:pull" \
+              2>/dev/null | jq -r '.token // empty' > "$RUNNER_TEMP/ghcr-pull.tok" || true
+          ) &
+          ghcr_tok_pid=$!
+
+          if [ "$DRY_RUN" != "true" ]; then
+            (
+              curl -fsS -H "X-Api-Token: $CURSEFORGE_TOKEN" \
+                "https://minecraft.curseforge.com/api/game/versions?cache=true" \
+                -o "$RUNNER_TEMP/cf-versions.json"
+            ) &
+            prefetch_pids+=($!)
+
+            (
+              curl -fsS -H "X-Api-Token: $CURSEFORGE_TOKEN" \
+                "https://minecraft.curseforge.com/api/game/version-types?cache=true" \
+                -o "$RUNNER_TEMP/cf-types.json"
+            ) &
+            prefetch_pids+=($!)
+
+            if [ "$VERSION_TYPE" = "release" ]; then
+              (
+                curl -fsS "https://api.modrinth.com/v2/project/qybk5meT/version?featured=true" \
+                  -o "$RUNNER_TEMP/mr-featured.json"
+              ) &
+              prefetch_pids+=($!)
+
+              (
+                curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/index.html?ref=version-api-gh-pages" \
+                  | jq -r '.sha // empty' > "$RUNNER_TEMP/pages-sha"
+              ) &
+              prefetch_pids+=($!)
+            fi
           fi
 
-          tag="v$version"
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
-            echo "::error::Tag $tag already exists, bump mod_version in gradle.properties first"
+          # Fetch exact commit tarball directly (no git init / actions/checkout overhead)
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
+            | tar -xz --strip-components=1
+
+          # 2. Parse metadata & validate changelog
+          version="$(sed -n 's/^mod_version=//p' gradle.properties | tr -d '\r')"
+          modid="$(sed -n 's/^modid=//p' gradle.properties | tr -d '\r')"
+          mc_version="$(sed -n 's/^mc_version=//p' gradle.properties | tr -d '\r')"
+          if [ -z "$version" ]; then
+            echo "::error::mod_version not found in gradle.properties"
             exit 1
           fi
 
@@ -79,13 +119,19 @@ jobs:
           # GitHub release notes keep the "# Changelog" heading used by past releases
           { echo '# Changelog'; cat "$RUNNER_TEMP/changelog.md"; } > "$RUNNER_TEMP/release-notes.md"
 
+          tag="v$version"
+          title="Release $tag"
           modrinth_name="$tag${SUBTITLE:+ - $SUBTITLE}"
+          release_date="$(TZ=Europe/Berlin date +%F)"  # CET/CEST
+
           {
             echo "version=$version"
+            echo "modid=$modid"
+            echo "mc_version=$mc_version"
             echo "tag=$tag"
-            echo "title=Release $tag"
+            echo "title=$title"
             echo "modrinth_name=$modrinth_name"
-            echo "date=$(TZ=Europe/Berlin date +%F)"  # CET/CEST
+            echo "date=$release_date"
           } >> "$GITHUB_OUTPUT"
 
           {
@@ -96,105 +142,345 @@ jobs:
             cat "$RUNNER_TEMP/changelog.md"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Build mod
-        run: ./gradlew build
+          # 3. Check duplicate tag in parallel with permanent GHCR SDK pull
+          check_tag() {
+            local code
+            code="$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")"
+            if [ "$code" = "200" ]; then
+              echo "::error::Tag $tag already exists, bump mod_version in gradle.properties first"
+              return 1
+            elif [ "$code" != "404" ]; then
+              echo "::error::Failed to verify tag $tag (HTTP $code)"
+              return 1
+            fi
+          }
+          check_tag &
+          tag_pid=$!
 
-      - name: Create GitHub release
-        if: ${{ !inputs.dry_run }}
+          # Reuse preinstalled JDK 17 from the runner tool-cache (fallback downloads Temurin 17 only if absent)
+          java_home="${JAVA_HOME_17_X64:-}"
+          if [ -z "$java_home" ] || [ ! -x "$java_home/bin/javac" ]; then
+            java_home="$RUNNER_TEMP/jdk17"
+            mkdir -p "$java_home"
+            curl -fsSL "https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jdk/hotspot/normal/eclipse" \
+              | tar -xz --strip-components=1 -C "$java_home"
+          fi
+          export JAVA_HOME="$java_home"
+          export PATH="$JAVA_HOME/bin:$PATH"
+
+          # 4. Pull permanent (~13 MiB) ABI-stripped CI SDK from GHCR (never expires)
+          sdk_tag="$(bash .github/scripts/ci-sdk-oci.sh tag)"
+          wait "$ghcr_tok_pid" || true
+          ghcr_tok="$(cat "$RUNNER_TEMP/ghcr-pull.tok" 2>/dev/null || true)"
+
+          sdk_push_pid=""
+          if bash .github/scripts/ci-sdk-oci.sh pull "$sdk_tag" "$ghcr_tok" && [ -f .ci-sdk/builder/CiBuild.class ]; then
+            echo "Restored permanent CI SDK: $sdk_tag"
+          else
+            echo "Permanent CI SDK $sdk_tag not found in GHCR; bootstrapping via Gradle..."
+            # Fail fast on duplicate tag before running cold Gradle bootstrap
+            wait "$tag_pid"
+            tag_pid=""
+            chmod +x gradlew
+            ./gradlew -Pci=true exportCiToolchain --no-daemon
+            # Push the permanent SDK to GHCR in the background while CiBuild runs
+            (
+              bash .github/scripts/ci-sdk-oci.sh push "$sdk_tag" \
+                || echo "::warning::Failed to push permanent CI SDK to GHCR (check repository Packages permissions)"
+            ) &
+            sdk_push_pid=$!
+          fi
+
+          # 5. Single-JVM in-memory build: indexed Mixin AP + background SpecialSource + jarJar assembly
+          "$JAVA_HOME/bin/java" -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xms256m -Xmx1g \
+            -cp .ci-sdk/builder CiBuild .ci-sdk . "$version" "$modid" VaultMapper
+
+          # Run Gradle test suite if unit tests exist
+          if [ -d src/test/java ] && find src/test/java -name '*.java' -print -quit | grep -q .; then
+            chmod +x gradlew
+            ./gradlew -Pci=true test --no-daemon
+          fi
+
+          if [ -n "$tag_pid" ]; then
+            wait "$tag_pid"
+          fi
+          for pid in "${prefetch_pids[@]}"; do
+            wait "$pid" || true
+          done
+          if [ -n "$sdk_push_pid" ]; then
+            wait "$sdk_push_pid" || true
+          fi
+
+      - name: Publish release and announce
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          TITLE: ${{ steps.meta.outputs.title }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          PRERELEASE: ${{ inputs.version_type != 'release' }}
-        run: |
-          extra=()
-          if [ "$PRERELEASE" = true ]; then extra+=(--prerelease); fi
-          gh release create "$TAG" "build/libs/vaultmapper-$VERSION.jar" \
-            --target "$GITHUB_SHA" --title "$TITLE" \
-            --notes-file "$RUNNER_TEMP/release-notes.md" "${extra[@]}"
-
-      - name: Publish to Modrinth and CurseForge
-        id: publish
-        if: ${{ !inputs.dry_run }}
-        uses: Kir-Antipov/mc-publish@v3.3
-        with:
-          modrinth-id: qybk5meT
-          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
-          modrinth-name: ${{ steps.meta.outputs.modrinth_name }}
-
-          curseforge-id: 1099126
-          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
-          curseforge-name: vaultmapper-${{ steps.meta.outputs.version }}.jar
-
-          files: build/libs/vaultmapper-${{ steps.meta.outputs.version }}.jar
-          version: ${{ steps.meta.outputs.version }}
-          version-type: ${{ inputs.version_type }}
-          changelog-file: ${{ runner.temp }}/changelog.md
-          loaders: forge
-          game-versions: 1.18.2
-
-      # mc-publish uses Modrinth's v2 API, which can't set the per-version environment
-      - name: Set Modrinth version environment
-        if: ${{ !inputs.dry_run }}
-        env:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
-          VERSION_ID: ${{ steps.publish.outputs.modrinth-version }}
-        run: |
-          curl -fsS -X PATCH "https://api.modrinth.com/v3/version/$VERSION_ID" \
-            -H "Authorization: $MODRINTH_TOKEN" -H 'Content-Type: application/json' \
-            --data '{"environment": "client_only_server_optional"}' \
-            || echo "::warning::Failed to set Modrinth environment, set it manually on the version page"
-
-      # The in-game update checker reads https://vmver.ndmh.xyz/ (GitHub Pages from the
-      # version-api-gh-pages branch) and compares it to the running version as an exact string
-      - name: Update version API
-        if: ${{ !inputs.dry_run && inputs.version_type == 'release' }}
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          branch=version-api-gh-pages
-          sha="$(gh api "repos/$GITHUB_REPOSITORY/contents/index.html?ref=$branch" --jq .sha)"
-          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/index.html" \
-            -f branch="$branch" -f sha="$sha" -f message="v$VERSION" \
-            -f content="$(printf '%s\n' "$VERSION" | base64 -w0)" --jq .commit.sha
-          # Make sure Pages rebuilds even if the commit above doesn't trigger it
-          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" --jq .status \
-            || echo "::warning::Couldn't request a Pages build, check that vmver.ndmh.xyz shows $VERSION"
-
-      - name: Announce on Discord
-        env:
+          CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DRY_RUN: ${{ inputs.dry_run }}
-          TITLE: ${{ steps.meta.outputs.title }}
-          DATE: ${{ steps.meta.outputs.date }}
-          MODRINTH_URL: https://modrinth.com/mod/vaultmapper/version/${{ steps.meta.outputs.version }}
-          CURSEFORGE_URL: https://www.curseforge.com/minecraft/mc-mods/vaultmapper/files/${{ steps.publish.outputs.curseforge-version || '<file id>' }}
+          VERSION_TYPE: ${{ inputs.version_type }}
+          PRERELEASE: ${{ inputs.version_type != 'release' }}
+          VERSION: ${{ steps.build.outputs.version }}
+          MODID: ${{ steps.build.outputs.modid }}
+          MC_VERSION: ${{ steps.build.outputs.mc_version }}
+          TAG: ${{ steps.build.outputs.tag }}
+          TITLE: ${{ steps.build.outputs.title }}
+          MODRINTH_NAME: ${{ steps.build.outputs.modrinth_name }}
+          DATE: ${{ steps.build.outputs.date }}
         run: |
+          set -euo pipefail
+          jar="build/libs/${MODID}-${VERSION}.jar"
+          changelog="$(cat "$RUNNER_TEMP/changelog.md")"
+          release_notes="$(cat "$RUNNER_TEMP/release-notes.md")"
+          cf_file_id='<file id>'
+
+          if [ "$DRY_RUN" != "true" ]; then
+            # Phase A: Publish to GitHub Releases, CurseForge, and Modrinth in parallel via direct curl
+            (
+              rel_payload="$(jq -cn \
+                --arg tag "$TAG" \
+                --arg sha "$GITHUB_SHA" \
+                --arg name "$TITLE" \
+                --arg body "$release_notes" \
+                --argjson prerelease "$PRERELEASE" \
+                '{tag_name: $tag, target_commitish: $sha, name: $name, body: $body, draft: false, prerelease: $prerelease}')"
+              rel_resp="$(curl -fsS --retry 2 --retry-delay 2 -X POST \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -H "Content-Type: application/json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases" \
+                --data "$rel_payload")"
+              rel_id="$(jq -r '.id // empty' <<<"$rel_resp")"
+              rel_url="$(jq -r '.html_url // empty' <<<"$rel_resp")"
+              if [ -z "$rel_id" ]; then
+                echo "::error::GitHub release creation failed: $rel_resp"
+                exit 1
+              fi
+              curl -fsS --retry 2 --retry-delay 2 -X POST \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -H "Content-Type: application/java-archive" \
+                "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/${rel_id}/assets?name=${MODID}-${VERSION}.jar" \
+                --data-binary "@${jar}" >/dev/null
+              echo "$rel_url"
+            ) >"$RUNNER_TEMP/pub-gh.log" 2>&1 &
+            gh_pid=$!
+
+            (
+              game_versions_json=""
+              if [ -s "$RUNNER_TEMP/cf-versions.json" ] && [ -s "$RUNNER_TEMP/cf-types.json" ]; then
+                game_versions_json="$(jq -cn \
+                  --slurpfile versions "$RUNNER_TEMP/cf-versions.json" \
+                  --slurpfile types "$RUNNER_TEMP/cf-types.json" \
+                  --arg mc "$MC_VERSION" '
+                  ($types[0] | map(select(.slug | test("^minecraft-[0-9]")) | .id)) as $mc_types |
+                  ($types[0] | map(select(.slug == "modloader") | .id)) as $loader_types |
+                  ($types[0] | map(select(.slug == "environment") | .id)) as $env_types |
+                  [
+                    ($versions[0][] | select((.gameVersionTypeID as $t | $mc_types | index($t)) and .name == $mc) | .id),
+                    ($versions[0][] | select((.gameVersionTypeID as $t | $loader_types | index($t)) and .slug == "forge") | .id),
+                    ($versions[0][] | select((.gameVersionTypeID as $t | $env_types | index($t)) and (.slug == "client" or .slug == "server")) | .id)
+                  ] | unique
+                ' 2>/dev/null || true)"
+              fi
+              if [ -z "$game_versions_json" ] || [ "$(jq 'length' <<<"$game_versions_json" 2>/dev/null || echo 0)" -lt 2 ]; then
+                if [ "$MC_VERSION" = "1.18.2" ]; then
+                  game_versions_json='[9008,7498,9638,9639]'
+                else
+                  echo "::error::Failed to resolve CurseForge gameVersions for Minecraft $MC_VERSION"
+                  exit 1
+                fi
+              fi
+
+              cf_meta="$(jq -cn \
+                --arg changelog "$changelog" \
+                --arg displayName "${MODID}-${VERSION}.jar" \
+                --arg releaseType "$VERSION_TYPE" \
+                --argjson gameVersions "$game_versions_json" \
+                '{changelog: $changelog, changelogType: "markdown", displayName: $displayName, releaseType: $releaseType, gameVersions: $gameVersions}')"
+
+              cf_resp="$(curl -fsS --retry 2 --retry-delay 5 \
+                -X POST "https://minecraft.curseforge.com/api/projects/1099126/upload-file" \
+                -H "X-Api-Token: $CURSEFORGE_TOKEN" \
+                -F "metadata=${cf_meta};type=application/json" \
+                -F "file=@${jar}")"
+              cf_id="$(jq -r '.id // empty' <<<"$cf_resp")"
+              if [ -z "$cf_id" ]; then
+                echo "::error::CurseForge upload returned unexpected response: $cf_resp"
+                exit 1
+              fi
+              printf '%s' "$cf_id" > "$RUNNER_TEMP/cf-id"
+              echo "Published to CurseForge: file ID $cf_id"
+            ) >"$RUNNER_TEMP/pub-cf.log" 2>&1 &
+            cf_pid=$!
+
+            (
+              featured=false
+              if [ "$VERSION_TYPE" = "release" ]; then featured=true; fi
+              mr_data="$(jq -cn \
+                --arg name "$MODRINTH_NAME" \
+                --arg version "$VERSION" \
+                --arg changelog "$changelog" \
+                --arg mc "$MC_VERSION" \
+                --arg version_type "$VERSION_TYPE" \
+                --argjson featured "$featured" \
+                '{
+                  name: $name,
+                  version_number: $version,
+                  changelog: $changelog,
+                  dependencies: [],
+                  game_versions: [$mc],
+                  version_type: $version_type,
+                  loaders: ["forge"],
+                  featured: $featured,
+                  project_id: "qybk5meT",
+                  file_parts: ["file"],
+                  primary_file: "file"
+                }')"
+
+              mr_resp="$(curl -fsS --retry 2 --retry-delay 5 \
+                -X POST "https://api.modrinth.com/v2/version" \
+                -H "Authorization: $MODRINTH_TOKEN" \
+                -F "data=${mr_data};type=application/json" \
+                -F "file=@${jar}")"
+              mr_id="$(jq -r '.id // empty' <<<"$mr_resp")"
+              if [ -z "$mr_id" ]; then
+                echo "::error::Modrinth upload returned unexpected response: $mr_resp"
+                exit 1
+              fi
+              echo "Published to Modrinth: version ID $mr_id"
+
+              # Set Modrinth v3 environment and unfeature previous versions in parallel
+              mr_post_pids=()
+              (
+                curl -fsS -X PATCH "https://api.modrinth.com/v3/version/$mr_id" \
+                  -H "Authorization: $MODRINTH_TOKEN" \
+                  -H 'Content-Type: application/json' \
+                  --data '{"environment": "client_only_server_optional"}' >/dev/null \
+                  || echo "::warning::Failed to set Modrinth environment, set it manually on the version page"
+              ) &
+              mr_post_pids+=($!)
+
+              if [ "$featured" = true ] && [ -s "$RUNNER_TEMP/mr-featured.json" ]; then
+                while IFS= read -r old_id; do
+                  [ -z "$old_id" ] && continue
+                  (
+                    curl -fsS -X PATCH "https://api.modrinth.com/v2/version/$old_id" \
+                      -H "Authorization: $MODRINTH_TOKEN" \
+                      -H 'Content-Type: application/json' \
+                      --data '{"featured": false}' >/dev/null \
+                      || echo "::warning::Failed to unfeature older Modrinth version $old_id"
+                  ) &
+                  mr_post_pids+=($!)
+                done < <(jq -r --arg new_id "$mr_id" --arg mc "$MC_VERSION" '
+                  .[] | select(.id != $new_id and (.loaders | index("forge")) and (.game_versions | index($mc))) | .id
+                ' "$RUNNER_TEMP/mr-featured.json" 2>/dev/null || true)
+              fi
+
+              for pid in "${mr_post_pids[@]}"; do
+                wait "$pid" || true
+              done
+            ) >"$RUNNER_TEMP/pub-mr.log" 2>&1 &
+            mr_pid=$!
+
+            failed=0
+            wait "$gh_pid" || failed=1
+            wait "$cf_pid" || failed=1
+            wait "$mr_pid" || failed=1
+
+            for pair in "GitHub Release:$RUNNER_TEMP/pub-gh.log" "CurseForge:$RUNNER_TEMP/pub-cf.log" "Modrinth:$RUNNER_TEMP/pub-mr.log"; do
+              echo "::group::${pair%%:*}"
+              cat "${pair#*:}"
+              echo "::endgroup::"
+            done
+
+            if [ "$failed" -ne 0 ]; then
+              exit 1
+            fi
+            cf_file_id="$(cat "$RUNNER_TEMP/cf-id")"
+          fi
+
+          # Phase B: Update version API (vmver.ndmh.xyz) and announce on Discord in parallel
+          modrinth_url="https://modrinth.com/mod/vaultmapper/version/${VERSION}"
+          curseforge_url="https://www.curseforge.com/minecraft/mc-mods/vaultmapper/files/${cf_file_id}"
           header="# $TITLE ($DATE)"
           # Modrinth link embeds; CurseForge link is wrapped in <> to suppress a second embed
-          footer="$(printf '%s\n<%s>' "$MODRINTH_URL" "$CURSEFORGE_URL")"
-          changelog="$(cat "$RUNNER_TEMP/changelog.md")"
+          footer="$(printf '%s\n<%s>' "$modrinth_url" "$curseforge_url")"
 
           # Discord caps message content at 2000 characters
           budget=$(( 2000 - ${#header} - ${#footer} - 4 ))
-          if [ "${#changelog}" -gt "$budget" ]; then
-            changelog="${changelog:0:$(( budget - 1 ))}…"
+          discord_changelog="$changelog"
+          if [ "${#discord_changelog}" -gt "$budget" ]; then
+            discord_changelog="${discord_changelog:0:$(( budget - 1 ))}…"
           fi
-          content="$(printf '%s\n%s\n\n%s' "$header" "$changelog" "$footer")"
-
+          content="$(printf '%s\n%s\n\n%s' "$header" "$discord_changelog" "$footer")"
           printf '\n#### Discord message\n```\n%s\n```\n' "$content" >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$DRY_RUN" = true ]; then
-            echo "Dry run, not posting to Discord"
-            exit 0
-          fi
-          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
-            echo "::warning::DISCORD_WEBHOOK_URL secret is not set, skipping announcement"
+            echo "Dry run, not publishing or posting to Discord"
             exit 0
           fi
 
-          jq -n --arg content "$content" '{content: $content, allowed_mentions: {parse: []}}' \
-            | curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$DISCORD_WEBHOOK_URL"
+          # The in-game update checker reads https://vmver.ndmh.xyz/ (GitHub Pages from the
+          # version-api-gh-pages branch) and compares it to the running version as an exact string
+          api_pid=""
+          if [ "$VERSION_TYPE" = "release" ]; then
+            (
+              branch=version-api-gh-pages
+              sha=""
+              if [ -s "$RUNNER_TEMP/pages-sha" ]; then
+                sha="$(cat "$RUNNER_TEMP/pages-sha")"
+              else
+                sha="$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/index.html?ref=$branch" \
+                  | jq -r .sha)"
+              fi
+              body="$(jq -cn --arg branch "$branch" --arg sha "$sha" --arg msg "v$VERSION" \
+                --arg content "$(printf '%s\n' "$VERSION" | base64 -w0)" \
+                '{branch: $branch, sha: $sha, message: $msg, content: $content}')"
+              curl -fsS -X PUT \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/index.html" \
+                --data "$body" | jq -r '.commit.sha'
+              # Make sure Pages rebuilds even if the commit above doesn't trigger it
+              curl -fsS -X POST \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/pages/builds" | jq -r '.status' \
+                || echo "::warning::Couldn't request a Pages build, check that vmver.ndmh.xyz shows $VERSION"
+            ) >"$RUNNER_TEMP/pub-api.log" 2>&1 &
+            api_pid=$!
+          fi
+
+          discord_pid=""
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::warning::DISCORD_WEBHOOK_URL secret is not set, skipping announcement"
+          else
+            (
+              jq -n --arg content "$content" '{content: $content, allowed_mentions: {parse: []}}' \
+                | curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$DISCORD_WEBHOOK_URL"
+            ) &
+            discord_pid=$!
+          fi
+
+          if [ -n "$api_pid" ]; then
+            api_ok=true
+            wait "$api_pid" || api_ok=false
+            echo "::group::Version API"
+            cat "$RUNNER_TEMP/pub-api.log"
+            echo "::endgroup::"
+            if [ "$api_ok" = false ]; then
+              echo "::warning::Failed to update version API (vmver.ndmh.xyz), update version-api-gh-pages manually"
+            fi
+          fi
+          if [ -n "$discord_pid" ]; then
+            wait "$discord_pid"
+          fi
