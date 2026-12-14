@@ -2,6 +2,7 @@ name: Release
 
 permissions:
   contents: write
+  pages: write
 
 on:
   workflow_dispatch:
@@ -144,6 +145,24 @@ jobs:
             -H "Authorization: $MODRINTH_TOKEN" -H 'Content-Type: application/json' \
             --data '{"environment": "client_only_server_optional"}' \
             || echo "::warning::Failed to set Modrinth environment, set it manually on the version page"
+
+      # The in-game update checker reads https://vmver.ndmh.xyz/ (GitHub Pages from the
+      # version-api-gh-pages branch) and compares it to the running version as an exact string
+      - name: Update version API
+        if: ${{ !inputs.dry_run && inputs.version_type == 'release' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          branch=version-api-gh-pages
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/contents/index.html?ref=$branch" --jq .sha)"
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/index.html" \
+            -f branch="$branch" -f sha="$sha" -f message="v$VERSION" \
+            -f content="$(printf '%s\n' "$VERSION" | base64 -w0)" --jq .commit.sha
+          # Make sure Pages rebuilds even if the commit above doesn't trigger it
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" --jq .status \
+            || echo "::warning::Couldn't request a Pages build, check that vmver.ndmh.xyz shows $VERSION"
 
       - name: Announce on Discord
         env:
