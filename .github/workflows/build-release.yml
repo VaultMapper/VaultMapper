@@ -1,4 +1,4 @@
-name: Build and upload jar to release
+name: Build and publish release
 
 permissions:
   contents: write
@@ -24,9 +24,101 @@ jobs:
           path: ~/.gradle/caches
           key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
           restore-keys: ${{ runner.os }}-gradle
+
+      # Release conventions: tag "v1.12", title "Release v1.12" (optionally "Release v1.12 - Subtitle"),
+      # body "# Changelog" followed by a bullet list.
+      - name: Read release metadata
+        id: meta
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASE_NAME: ${{ github.event.release.name }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          CREATED_AT: ${{ github.event.release.created_at }}
+        run: |
+          version="${TAG#v}"
+          mod_version="$(sed -n 's/^mod_version=//p' gradle.properties | tr -d '\r')"
+          if [ "$version" != "$mod_version" ]; then
+            echo "::error::Release tag $TAG does not match mod_version=$mod_version in gradle.properties"
+            exit 1
+          fi
+
+          # "Release v1.11 - Subtitle" -> "v1.11 - Subtitle" (Modrinth version name)
+          title="${RELEASE_NAME:-Release $TAG}"
+          display_name="$(printf '%s' "$title" | sed -E 's/^.*[Rr]elease +//')"
+
+          # Drop CRs and the leading "# Changelog" heading
+          printf '%s' "$RELEASE_BODY" | tr -d '\r' \
+            | sed -E '1{/^#+ *[Cc]hangelog *$/d}' \
+            | sed -e '/./,$!d' > "$RUNNER_TEMP/changelog.md"
+
+          {
+            echo "version=$version"
+            echo "title=$title"
+            echo "display_name=$display_name"
+            echo "date=${CREATED_AT%%T*}"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build mod
         run: ./gradlew build
       - uses: AButler/upload-release-assets@v3.0
         with:
           files: "build/libs/*.jar"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish to Modrinth and CurseForge
+        id: publish
+        uses: Kir-Antipov/mc-publish@v3.3
+        with:
+          modrinth-id: qybk5meT
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          modrinth-name: ${{ steps.meta.outputs.display_name }}
+
+          curseforge-id: 1099126
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          curseforge-name: vaultmapper-${{ steps.meta.outputs.version }}.jar
+
+          files: build/libs/vaultmapper-${{ steps.meta.outputs.version }}.jar
+          version: ${{ steps.meta.outputs.version }}
+          version-type: release
+          changelog-file: ${{ runner.temp }}/changelog.md
+          loaders: forge
+          game-versions: 1.18.2
+
+      # mc-publish uses Modrinth's v2 API, which can't set the per-version environment
+      - name: Set Modrinth version environment
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          VERSION_ID: ${{ steps.publish.outputs.modrinth-version }}
+        run: |
+          curl -fsS -X PATCH "https://api.modrinth.com/v3/version/$VERSION_ID" \
+            -H "Authorization: $MODRINTH_TOKEN" -H 'Content-Type: application/json' \
+            --data '{"environment": "client_only_server_optional"}' \
+            || echo "::warning::Failed to set Modrinth environment, set it manually on the version page"
+
+      - name: Announce on Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          DATE: ${{ steps.meta.outputs.date }}
+          MODRINTH_URL: https://modrinth.com/mod/vaultmapper/version/${{ steps.meta.outputs.version }}
+          CURSEFORGE_URL: https://www.curseforge.com/minecraft/mc-mods/vaultmapper/files/${{ steps.publish.outputs.curseforge-version }}
+        run: |
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::warning::DISCORD_WEBHOOK_URL secret is not set, skipping announcement"
+            exit 0
+          fi
+
+          header="# $TITLE ($DATE)"
+          # Modrinth link embeds; CurseForge link is wrapped in <> to suppress a second embed
+          footer="$(printf '%s\n<%s>' "$MODRINTH_URL" "$CURSEFORGE_URL")"
+          changelog="$(cat "$RUNNER_TEMP/changelog.md")"
+
+          # Discord caps message content at 2000 characters
+          budget=$(( 2000 - ${#header} - ${#footer} - 4 ))
+          if [ "${#changelog}" -gt "$budget" ]; then
+            changelog="${changelog:0:$(( budget - 1 ))}…"
+          fi
+
+          jq -n --arg content "$(printf '%s\n%s\n\n%s' "$header" "$changelog" "$footer")" \
+            '{content: $content, allowed_mentions: {parse: []}}' \
+            | curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$DISCORD_WEBHOOK_URL"
