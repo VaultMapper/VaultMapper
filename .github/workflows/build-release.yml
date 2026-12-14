@@ -55,7 +55,7 @@ jobs:
             echo "version=$version"
             echo "title=$title"
             echo "display_name=$display_name"
-            echo "date=${CREATED_AT%%T*}"
+            echo "date=$(TZ=Europe/Berlin date -d "$CREATED_AT" +%F)"  # CET/CEST
           } >> "$GITHUB_OUTPUT"
 
       - name: Build mod
