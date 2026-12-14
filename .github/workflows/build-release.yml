@@ -1,14 +1,37 @@
-name: Build and publish release
+name: Release
 
 permissions:
   contents: write
 
 on:
-  release:
-    types: [created]
+  workflow_dispatch:
+    inputs:
+      subtitle:
+        description: 'Optional Modrinth version subtitle, e.g. "Minecraft server map sync" -> "v1.12 - Minecraft server map sync"'
+        required: false
+        type: string
+      changelog:
+        description: 'Changelog entries separated by "|" (or newlines), e.g. "Added X | Fixed Y". Leading "- " is optional'
+        required: true
+        type: string
+      version_type:
+        description: 'Release channel'
+        required: true
+        type: choice
+        default: release
+        options: [release, beta, alpha]
+      dry_run:
+        description: 'Dry run: build and preview the release + Discord message without publishing anything'
+        required: true
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
 
     steps:
@@ -25,53 +48,78 @@ jobs:
           key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
           restore-keys: ${{ runner.os }}-gradle
 
-      # Release conventions: tag "v1.12", title "Release v1.12" (optionally "Release v1.12 - Subtitle"),
-      # body "# Changelog" followed by a bullet list.
-      - name: Read release metadata
+      - name: Prepare release metadata
         id: meta
         env:
-          TAG: ${{ github.event.release.tag_name }}
-          RELEASE_NAME: ${{ github.event.release.name }}
-          RELEASE_BODY: ${{ github.event.release.body }}
-          CREATED_AT: ${{ github.event.release.created_at }}
+          SUBTITLE: ${{ inputs.subtitle }}
+          CHANGELOG: ${{ inputs.changelog }}
         run: |
-          version="${TAG#v}"
-          mod_version="$(sed -n 's/^mod_version=//p' gradle.properties | tr -d '\r')"
-          if [ "$version" != "$mod_version" ]; then
-            echo "::error::Release tag $TAG does not match mod_version=$mod_version in gradle.properties"
+          # The version always comes from the repo
+          version="$(sed -n 's/^mod_version=//p' gradle.properties | tr -d '\r')"
+          if [ -z "$version" ]; then
+            echo "::error::mod_version not found in gradle.properties"
             exit 1
           fi
 
-          # "Release v1.11 - Subtitle" -> "v1.11 - Subtitle" (Modrinth version name)
-          title="${RELEASE_NAME:-Release $TAG}"
-          display_name="$(printf '%s' "$title" | sed -E 's/^.*[Rr]elease +//')"
+          tag="v$version"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::Tag $tag already exists, bump mod_version in gradle.properties first"
+            exit 1
+          fi
 
-          # Drop CRs and the leading "# Changelog" heading
-          printf '%s' "$RELEASE_BODY" | tr -d '\r' \
-            | sed -E '1{/^#+ *[Cc]hangelog *$/d}' \
-            | sed -e '/./,$!d' > "$RUNNER_TEMP/changelog.md"
+          # "Added X | Fixed Y" -> "- Added X\n- Fixed Y"
+          printf '%s' "$CHANGELOG" | tr -d '\r' | tr '|' '\n' \
+            | sed -E 's/^[[:space:]]*(-[[:space:]]*)?//; s/[[:space:]]+$//' \
+            | sed -e '/^$/d' -e 's/^/- /' > "$RUNNER_TEMP/changelog.md"
+          if [ ! -s "$RUNNER_TEMP/changelog.md" ]; then
+            echo "::error::Changelog is empty"
+            exit 1
+          fi
+          # GitHub release notes keep the "# Changelog" heading used by past releases
+          { echo '# Changelog'; cat "$RUNNER_TEMP/changelog.md"; } > "$RUNNER_TEMP/release-notes.md"
 
+          modrinth_name="$tag${SUBTITLE:+ - $SUBTITLE}"
           {
             echo "version=$version"
-            echo "title=$title"
-            echo "display_name=$display_name"
-            echo "date=$(TZ=Europe/Berlin date -d "$CREATED_AT" +%F)"  # CET/CEST
+            echo "tag=$tag"
+            echo "title=Release $tag"
+            echo "modrinth_name=$modrinth_name"
+            echo "date=$(TZ=Europe/Berlin date +%F)"  # CET/CEST
           } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### ${{ inputs.dry_run && 'Dry run: ' || '' }}Release $tag"
+            echo "- Modrinth name: \`$modrinth_name\`"
+            echo "- Channel: \`${{ inputs.version_type }}\`"
+            echo
+            cat "$RUNNER_TEMP/changelog.md"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build mod
         run: ./gradlew build
-      - uses: AButler/upload-release-assets@v3.0
-        with:
-          files: "build/libs/*.jar"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create GitHub release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ inputs.version_type != 'release' }}
+        run: |
+          gh release create "$TAG" "build/libs/vaultmapper-$VERSION.jar" \
+            --target "$GITHUB_SHA" --title "$TITLE" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            $([ "$PRERELEASE" = true ] && echo --prerelease)
 
       - name: Publish to Modrinth and CurseForge
         id: publish
+        if: ${{ !inputs.dry_run }}
         uses: Kir-Antipov/mc-publish@v3.3
         with:
           modrinth-id: qybk5meT
           modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
-          modrinth-name: ${{ steps.meta.outputs.display_name }}
+          modrinth-name: ${{ steps.meta.outputs.modrinth_name }}
 
           curseforge-id: 1099126
           curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
@@ -79,13 +127,14 @@ jobs:
 
           files: build/libs/vaultmapper-${{ steps.meta.outputs.version }}.jar
           version: ${{ steps.meta.outputs.version }}
-          version-type: release
+          version-type: ${{ inputs.version_type }}
           changelog-file: ${{ runner.temp }}/changelog.md
           loaders: forge
           game-versions: 1.18.2
 
       # mc-publish uses Modrinth's v2 API, which can't set the per-version environment
       - name: Set Modrinth version environment
+        if: ${{ !inputs.dry_run }}
         env:
           MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
           VERSION_ID: ${{ steps.publish.outputs.modrinth-version }}
@@ -98,16 +147,12 @@ jobs:
       - name: Announce on Discord
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          DRY_RUN: ${{ inputs.dry_run }}
           TITLE: ${{ steps.meta.outputs.title }}
           DATE: ${{ steps.meta.outputs.date }}
           MODRINTH_URL: https://modrinth.com/mod/vaultmapper/version/${{ steps.meta.outputs.version }}
-          CURSEFORGE_URL: https://www.curseforge.com/minecraft/mc-mods/vaultmapper/files/${{ steps.publish.outputs.curseforge-version }}
+          CURSEFORGE_URL: https://www.curseforge.com/minecraft/mc-mods/vaultmapper/files/${{ steps.publish.outputs.curseforge-version || '<file id>' }}
         run: |
-          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
-            echo "::warning::DISCORD_WEBHOOK_URL secret is not set, skipping announcement"
-            exit 0
-          fi
-
           header="# $TITLE ($DATE)"
           # Modrinth link embeds; CurseForge link is wrapped in <> to suppress a second embed
           footer="$(printf '%s\n<%s>' "$MODRINTH_URL" "$CURSEFORGE_URL")"
@@ -118,7 +163,18 @@ jobs:
           if [ "${#changelog}" -gt "$budget" ]; then
             changelog="${changelog:0:$(( budget - 1 ))}…"
           fi
+          content="$(printf '%s\n%s\n\n%s' "$header" "$changelog" "$footer")"
 
-          jq -n --arg content "$(printf '%s\n%s\n\n%s' "$header" "$changelog" "$footer")" \
-            '{content: $content, allowed_mentions: {parse: []}}' \
+          printf '\n#### Discord message\n```\n%s\n```\n' "$content" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$DRY_RUN" = true ]; then
+            echo "Dry run, not posting to Discord"
+            exit 0
+          fi
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::warning::DISCORD_WEBHOOK_URL secret is not set, skipping announcement"
+            exit 0
+          fi
+
+          jq -n --arg content "$content" '{content: $content, allowed_mentions: {parse: []}}' \
             | curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$DISCORD_WEBHOOK_URL"
