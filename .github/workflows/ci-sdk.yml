@@ -1,0 +1,57 @@
+name: Build CI SDK
+
+permissions:
+  contents: read
+  packages: write
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'build.gradle'
+      - 'gradle.properties'
+      - 'gradle/wrapper/gradle-wrapper.properties'
+      - '.github/scripts/CiBuild.java'
+      - '.github/scripts/ci-sdk-oci.sh'
+      - '.github/workflows/ci-sdk.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ci-sdk
+  cancel-in-progress: true
+
+jobs:
+  build-sdk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Ensure permanent CI SDK in GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          # Fetch exact commit tarball directly (zero external actions)
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
+            | tar -xz --strip-components=1
+
+          sdk_tag="$(bash .github/scripts/ci-sdk-oci.sh tag)"
+          if bash .github/scripts/ci-sdk-oci.sh exists "$sdk_tag"; then
+            echo "Permanent CI SDK $sdk_tag already present in GHCR; nothing to do."
+            exit 0
+          fi
+
+          java_home="${JAVA_HOME_17_X64:-}"
+          if [ -z "$java_home" ] || [ ! -x "$java_home/bin/javac" ]; then
+            java_home="$RUNNER_TEMP/jdk17"
+            mkdir -p "$java_home"
+            curl -fsSL "https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jdk/hotspot/normal/eclipse" \
+              | tar -xz --strip-components=1 -C "$java_home"
+          fi
+          export JAVA_HOME="$java_home"
+          export PATH="$JAVA_HOME/bin:$PATH"
+
+          chmod +x gradlew
+          ./gradlew -Pci=true exportCiToolchain --no-daemon
+          bash .github/scripts/ci-sdk-oci.sh push "$sdk_tag"

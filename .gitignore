@@ -16,6 +16,7 @@ out
 # gradle
 build
 .gradle
+.ci-sdk
 
 # other
 eclipse
